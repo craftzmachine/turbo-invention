@@ -1,12 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use iced::widget::{button, column, container, pick_list, row, text};
-use iced::{Alignment, Element, Fill, Length, Task, Theme};
+use iced::widget::{button, column, container, pick_list, progress_bar, row, text};
+use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -21,6 +22,7 @@ fn main() -> iced::Result {
     iced::application(App::default, update, view)
         .title("PDF Compressor")
         .theme(theme)
+        .subscription(subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(620.0, 440.0),
             icon: Some(icon),
@@ -31,6 +33,27 @@ fn main() -> iced::Result {
 
 fn theme(_app: &App) -> Theme {
     Theme::Dark
+}
+
+fn subscription(app: &App) -> Subscription<Message> {
+    if app.busy {
+        Subscription::run(progress_stream)
+    } else {
+        Subscription::none()
+    }
+}
+
+fn progress_stream() -> impl iced::futures::Stream<Item = Message> {
+    let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(35));
+            if sender.unbounded_send(Message::ProgressTick).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +91,8 @@ struct App {
     input: Option<PathBuf>,
     preset: Preset,
     busy: bool,
+    progress: f32,
+    progress_direction: f32,
     status: String,
 }
 
@@ -77,6 +102,7 @@ enum Message {
     FileChosen(Option<PathBuf>),
     PresetChanged(Preset),
     Compress,
+    ProgressTick,
     CompressionFinished(Result<CompressionResult, String>),
 }
 
@@ -118,6 +144,8 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             };
             let preset = app.preset;
             app.busy = true;
+            app.progress = 0.0;
+            app.progress_direction = 1.0;
             app.status = "Compressing… this may take a moment.".into();
             Task::perform(
                 run_compression_off_thread(input, preset),
@@ -125,8 +153,21 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             )
         }
         Message::Compress => Task::none(),
+        Message::ProgressTick if app.busy => {
+            app.progress += app.progress_direction * 2.5;
+            if app.progress >= 100.0 {
+                app.progress = 100.0;
+                app.progress_direction = -1.0;
+            } else if app.progress <= 0.0 {
+                app.progress = 0.0;
+                app.progress_direction = 1.0;
+            }
+            Task::none()
+        }
+        Message::ProgressTick => Task::none(),
         Message::CompressionFinished(result) => {
             app.busy = false;
+            app.progress = 0.0;
             app.status = match result {
                 Ok(result) => {
                     let change = if result.output_size <= result.input_size {
@@ -186,6 +227,10 @@ fn view(app: &App) -> Element<'_, Message> {
     if !app.status.is_empty() {
         content = content.push(text(&app.status).size(14));
     }
+    if app.busy {
+        content =
+            content.push(container(progress_bar(0.0..=100.0, app.progress)).width(Length::Fill));
+    }
 
     container(content)
         .padding(36)
@@ -235,6 +280,12 @@ fn compress_pdf(input: &Path, preset: Preset) -> Result<CompressionResult, Strin
             format!("Could not configure bundled Ghostscript resources: {error}")
         })?;
         command.env("GS_LIB", library_paths);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 
     let result = command
