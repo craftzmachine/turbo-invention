@@ -1,7 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use iced::widget::{button, column, container, pick_list, progress_bar, row, text};
-use iced::{Alignment, Element, Fill, Length, Subscription, Task, Theme};
+use iced::widget::{button, column, container, progress_bar, row, text};
+use iced::{
+    Alignment, Background, Border, Color, Element, Fill, Length, Subscription, Task, Theme,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -24,7 +26,7 @@ fn main() -> iced::Result {
         .theme(theme)
         .subscription(subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(620.0, 440.0),
+            size: iced::Size::new(800.0, 900.0),
             icon: Some(icon),
             ..iced::window::Settings::default()
         })
@@ -36,10 +38,29 @@ fn theme(_app: &App) -> Theme {
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
-    if app.busy {
+    let progress = if app.busy {
         Subscription::run(progress_stream)
     } else {
         Subscription::none()
+    };
+    let file_events = iced::event::listen_with(file_event_message);
+    Subscription::batch([progress, file_events])
+}
+
+fn file_event_message(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            Some(Message::FileDropped(path))
+        }
+        iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::DragHover(true)),
+        iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
+            Some(Message::DragHover(false))
+        }
+        _ => None,
     }
 }
 
@@ -65,8 +86,6 @@ enum Preset {
 }
 
 impl Preset {
-    const ALL: [Self; 3] = [Self::Screen, Self::Ebook, Self::Print];
-
     fn setting(self) -> &'static str {
         match self {
             Self::Screen => "/screen",
@@ -74,34 +93,47 @@ impl Preset {
             Self::Print => "/printer",
         }
     }
-}
 
-impl std::fmt::Display for Preset {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Screen => "Screen (smallest file)",
-            Self::Ebook => "Ebook (balanced)",
-            Self::Print => "Print (higher quality)",
-        })
+    fn title(self) -> &'static str {
+        match self {
+            Self::Screen => "Screen",
+            Self::Ebook => "Ebook",
+            Self::Print => "Print",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Screen => "Smallest file",
+            Self::Ebook => "Balanced quality",
+            Self::Print => "Sharper pages",
+        }
     }
 }
 
 #[derive(Default)]
 struct App {
     input: Option<PathBuf>,
+    input_size: Option<u64>,
     preset: Preset,
     busy: bool,
     progress: f32,
     progress_direction: f32,
+    drag_hovered: bool,
     status: String,
+    result: Option<CompressionResult>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     ChooseFile,
     FileChosen(Option<PathBuf>),
+    FileDropped(PathBuf),
+    DragHover(bool),
     PresetChanged(Preset),
     Compress,
+    CompressAnother,
+    OpenOutputFolder,
     ProgressTick,
     CompressionFinished(Result<CompressionResult, String>),
 }
@@ -127,11 +159,21 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         ),
         Message::ChooseFile => Task::none(),
         Message::FileChosen(Some(path)) => {
-            app.input = Some(path);
-            app.status.clear();
+            choose_pdf(app, path);
             Task::none()
         }
         Message::FileChosen(None) => Task::none(),
+        Message::FileDropped(path) if !app.busy => {
+            app.drag_hovered = false;
+            choose_pdf(app, path);
+            Task::none()
+        }
+        Message::FileDropped(_) => Task::none(),
+        Message::DragHover(is_hovered) if !app.busy => {
+            app.drag_hovered = is_hovered;
+            Task::none()
+        }
+        Message::DragHover(_) => Task::none(),
         Message::PresetChanged(preset) if !app.busy => {
             app.preset = preset;
             Task::none()
@@ -147,12 +189,31 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
             app.progress = 0.0;
             app.progress_direction = 1.0;
             app.status = "Compressing… this may take a moment.".into();
+            app.result = None;
             Task::perform(
                 run_compression_off_thread(input, preset),
                 Message::CompressionFinished,
             )
         }
         Message::Compress => Task::none(),
+        Message::CompressAnother if !app.busy => {
+            app.input = None;
+            app.input_size = None;
+            app.result = None;
+            app.status.clear();
+            Task::none()
+        }
+        Message::CompressAnother => Task::none(),
+        Message::OpenOutputFolder if !app.busy => {
+            if let Some(result) = &app.result {
+                let folder = result.output.parent().unwrap_or_else(|| Path::new("."));
+                if let Err(error) = open_output_folder(folder) {
+                    app.status = error;
+                }
+            }
+            Task::none()
+        }
+        Message::OpenOutputFolder => Task::none(),
         Message::ProgressTick if app.busy => {
             app.progress += app.progress_direction * 2.5;
             if app.progress >= 100.0 {
@@ -168,77 +229,427 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::CompressionFinished(result) => {
             app.busy = false;
             app.progress = 0.0;
-            app.status = match result {
+            app.drag_hovered = false;
+            match result {
                 Ok(result) => {
-                    let change = if result.output_size <= result.input_size {
-                        format!(
-                            "{} smaller",
-                            format_bytes(result.input_size - result.output_size)
-                        )
-                    } else {
-                        format!(
-                            "{} larger",
-                            format_bytes(result.output_size - result.input_size)
-                        )
-                    };
-                    format!(
-                        "Saved {}\n{} → {} ({change}).",
-                        result.output.display(),
-                        format_bytes(result.input_size),
-                        format_bytes(result.output_size)
-                    )
+                    app.status.clear();
+                    app.result = Some(result);
                 }
-                Err(error) => error,
-            };
+                Err(error) => {
+                    app.result = None;
+                    app.status = error;
+                }
+            }
             Task::none()
         }
     }
 }
 
-fn view(app: &App) -> Element<'_, Message> {
-    let chosen_file = app.input.as_ref().map_or_else(
-        || text("No PDF selected").size(16),
-        |path| text(path.display().to_string()).size(15),
-    );
+fn choose_pdf(app: &mut App, path: PathBuf) {
+    if app.busy {
+        return;
+    }
+    match validate_input(&path).and_then(|()| {
+        fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| format!("Could not read the PDF size: {error}"))
+    }) {
+        Ok(size) => {
+            app.input = Some(path);
+            app.input_size = Some(size);
+            app.result = None;
+            app.status.clear();
+            app.drag_hovered = false;
+        }
+        Err(error) => app.status = error,
+    }
+}
 
-    let choose_button =
-        button("Choose PDF…").on_press_maybe((!app.busy).then_some(Message::ChooseFile));
+fn view(app: &App) -> Element<'_, Message> {
+    let header = row![
+        container(text("PDF").size(18).color(Color::WHITE))
+            .padding(12)
+            .style(|_| container::Style {
+                background: Some(Background::Color(accent_color())),
+                border: Border::default().rounded(12),
+                ..container::Style::default()
+            }),
+        column![
+            text("PDF Compressor").size(27).color(text_color()),
+            text("A smaller file, ready to share.")
+                .size(14)
+                .color(muted_color()),
+        ]
+        .spacing(3),
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+
+    let browse_button = button("Browse files")
+        .on_press_maybe((!app.busy).then_some(Message::ChooseFile))
+        .padding([10, 18])
+        .style(secondary_button_style);
+    let drop_title = if app.input.is_some() {
+        "Drop another PDF to replace it"
+    } else {
+        "Drop your PDF here"
+    };
+    let drop_zone = container(
+        column![
+            text("↓").size(30).color(accent_color()),
+            text(drop_title).size(19).color(text_color()),
+            text("or browse from your computer · PDF files only")
+                .size(13)
+                .color(muted_color()),
+            browse_button,
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center),
+    )
+    .padding([20, 18])
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(if app.drag_hovered {
+            Color::from_rgb8(30, 52, 82)
+        } else {
+            panel_color()
+        })),
+        border: Border::default()
+            .rounded(18)
+            .width(if app.drag_hovered { 2.0 } else { 1.0 })
+            .color(if app.drag_hovered {
+                accent_color()
+            } else {
+                edge_color()
+            }),
+        ..container::Style::default()
+    });
+
+    let mut content = column![
+        header,
+        text("COMPRESS A PDF").size(12).color(muted_color()),
+        drop_zone,
+    ]
+    .spacing(18)
+    .width(Length::Fill);
+
+    if let (Some(path), Some(size)) = (&app.input, app.input_size) {
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Selected PDF".to_string());
+        let folder = path
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default();
+        let file_card = container(
+            column![
+                row![
+                    text("READY TO COMPRESS").size(11).color(accent_color()),
+                    iced::widget::space::horizontal(),
+                    text(format_bytes(size)).size(13).color(muted_color()),
+                ]
+                .align_y(Alignment::Center),
+                text(filename).size(17).color(text_color()),
+                text(folder).size(12).color(muted_color()),
+            ]
+            .spacing(8),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(panel_style);
+        content = content.push(file_card);
+    }
+
+    let preset_cards = row![
+        preset_card(app.preset, Preset::Screen, app.busy),
+        preset_card(app.preset, Preset::Ebook, app.busy),
+        preset_card(app.preset, Preset::Print, app.busy),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    content = content
+        .push(text("COMPRESSION PRESET").size(12).color(muted_color()))
+        .push(preset_cards);
+
     let compress_button = button(if app.busy {
         "Compressing…"
     } else {
-        "Compress PDF"
+        "Compress PDF  →"
     })
-    .on_press_maybe((!app.busy && app.input.is_some()).then_some(Message::Compress));
+    .on_press_maybe((!app.busy && app.input.is_some()).then_some(Message::Compress))
+    .padding([14, 20])
+    .width(Length::Fill)
+    .style(primary_button_style);
+    content = content.push(compress_button);
 
-    let mut content = column![
-        text("PDF Compressor").size(32),
-        text("Create a smaller copy of a PDF with Ghostscript.").size(16),
-        row![choose_button, chosen_file]
-            .spacing(16)
-            .align_y(Alignment::Center),
-        text("Compression quality").size(16),
-        pick_list(&Preset::ALL[..], Some(app.preset), Message::PresetChanged).width(Length::Fill),
-        compress_button,
-    ]
-    .spacing(18)
-    .align_x(Alignment::Start)
-    .width(Length::Fill);
-
-    if !app.status.is_empty() {
-        content = content.push(text(&app.status).size(14));
-    }
     if app.busy {
-        content =
-            content.push(container(progress_bar(0.0..=100.0, app.progress)).width(Length::Fill));
+        content = content.push(
+            container(
+                column![
+                    row![
+                        text("Working on your PDF").size(13).color(text_color()),
+                        iced::widget::space::horizontal(),
+                        text("This can take a moment").size(12).color(muted_color()),
+                    ]
+                    .align_y(Alignment::Center),
+                    progress_bar(0.0..=100.0, app.progress),
+                ]
+                .spacing(10),
+            )
+            .width(Length::Fill)
+            .padding(16)
+            .style(panel_style),
+        );
+    }
+
+    if let Some(result) = &app.result {
+        content = content.push(result_card(result));
+    }
+    if !app.status.is_empty() {
+        content = content.push(
+            container(
+                text(&app.status)
+                    .size(13)
+                    .color(Color::from_rgb8(255, 193, 191)),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(55, 31, 43))),
+                border: Border::default()
+                    .rounded(12)
+                    .color(Color::from_rgb8(117, 61, 72)),
+                ..container::Style::default()
+            }),
+        );
     }
 
     container(content)
-        .padding(36)
+        .padding(30)
         .width(Fill)
         .height(Fill)
         .center_x(Fill)
-        .center_y(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb8(12, 18, 31))),
+            ..container::Style::default()
+        })
         .into()
+}
+
+fn preset_card(selected: Preset, preset: Preset, disabled: bool) -> Element<'static, Message> {
+    let is_selected = selected == preset;
+    button(
+        column![
+            text(preset.title()).size(15).color(text_color()),
+            text(preset.description()).size(12).color(muted_color()),
+        ]
+        .spacing(5)
+        .align_x(Alignment::Start),
+    )
+    .on_press_maybe((!disabled).then_some(Message::PresetChanged(preset)))
+    .padding(15)
+    .width(Length::Fill)
+    .style(move |_, status| {
+        let background = if is_selected {
+            Color::from_rgb8(30, 51, 79)
+        } else if status == button::Status::Hovered {
+            Color::from_rgb8(31, 42, 62)
+        } else {
+            panel_color()
+        };
+        button::Style {
+            background: Some(Background::Color(background)),
+            text_color: text_color(),
+            border: Border::default()
+                .rounded(14)
+                .width(if is_selected { 1.5 } else { 1.0 })
+                .color(if is_selected {
+                    accent_color()
+                } else {
+                    edge_color()
+                }),
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn result_card(result: &CompressionResult) -> Element<'_, Message> {
+    let (change, detail, saved) = size_change(result.input_size, result.output_size);
+    let change_label = match saved {
+        Some(true) => "SAVED",
+        Some(false) => "SIZE CHANGE",
+        None => "NO CHANGE",
+    };
+    let output_folder = result
+        .output
+        .parent()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let metrics = row![
+        metric_card("ORIGINAL", format_bytes(result.input_size), None),
+        metric_card("COMPRESSED", format_bytes(result.output_size), None),
+        metric_card(change_label, change, saved,),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    container(
+        column![
+            text("COMPRESSION COMPLETE").size(11).color(accent_color()),
+            text(detail).size(23).color(text_color()),
+            metrics,
+            text(result.output.display().to_string())
+                .size(13)
+                .color(text_color()),
+            text(output_folder).size(12).color(muted_color()),
+            row![
+                button("Open output folder")
+                    .on_press(Message::OpenOutputFolder)
+                    .padding([10, 15])
+                    .style(secondary_button_style),
+                button("Compress another")
+                    .on_press(Message::CompressAnother)
+                    .padding([10, 15])
+                    .style(primary_button_style),
+            ]
+            .spacing(10),
+        ]
+        .spacing(13),
+    )
+    .padding(18)
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb8(19, 39, 49))),
+        border: Border::default()
+            .rounded(16)
+            .color(Color::from_rgb8(43, 91, 82)),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn metric_card(
+    label: &'static str,
+    value: String,
+    saved: Option<bool>,
+) -> Element<'static, Message> {
+    let value_color = match saved {
+        Some(true) => Color::from_rgb8(114, 224, 184),
+        Some(false) => Color::from_rgb8(255, 194, 133),
+        None => text_color(),
+    };
+    container(
+        column![
+            text(label).size(10).color(muted_color()),
+            text(value).size(16).color(value_color),
+        ]
+        .spacing(6),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(panel_style)
+    .into()
+}
+
+fn size_change(input_size: u64, output_size: u64) -> (String, String, Option<bool>) {
+    if input_size == output_size {
+        return (
+            "No change".into(),
+            "Your PDF is ready with the same file size".into(),
+            None,
+        );
+    }
+    let difference = input_size.abs_diff(output_size);
+    let percentage = difference as f64 / input_size as f64 * 100.0;
+    if output_size < input_size {
+        (
+            format!("{} smaller", format_bytes(difference)),
+            format!("Saved {percentage:.1}% of the original size"),
+            Some(true),
+        )
+    } else {
+        (
+            format!("{} larger", format_bytes(difference)),
+            format!("Output is {percentage:.1}% larger"),
+            Some(false),
+        )
+    }
+}
+
+fn panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(panel_color())),
+        border: Border::default().rounded(14).color(edge_color()),
+        ..container::Style::default()
+    }
+}
+
+fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Disabled => Color::from_rgb8(57, 76, 102),
+        button::Status::Hovered => Color::from_rgb8(91, 169, 255),
+        button::Status::Pressed => Color::from_rgb8(48, 122, 206),
+        button::Status::Active => accent_color(),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: Color::WHITE,
+        border: Border::default().rounded(12),
+        ..button::Style::default()
+    }
+}
+
+fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = if status == button::Status::Hovered {
+        Color::from_rgb8(42, 57, 80)
+    } else {
+        Color::from_rgb8(34, 46, 66)
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: text_color(),
+        border: Border::default().rounded(11).color(edge_color()),
+        ..button::Style::default()
+    }
+}
+
+fn panel_color() -> Color {
+    Color::from_rgb8(21, 31, 49)
+}
+
+fn edge_color() -> Color {
+    Color::from_rgb8(43, 58, 81)
+}
+
+fn accent_color() -> Color {
+    Color::from_rgb8(66, 150, 242)
+}
+
+fn text_color() -> Color {
+    Color::from_rgb8(238, 243, 250)
+}
+
+fn muted_color() -> Color {
+    Color::from_rgb8(154, 170, 194)
+}
+
+fn open_output_folder(folder: &Path) -> Result<(), String> {
+    let mut command = Command::new("explorer.exe");
+    command.arg(folder);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open the output folder: {error}"))
 }
 
 async fn run_compression_off_thread(
@@ -578,6 +989,34 @@ mod tests {
         assert_eq!(Preset::Ebook.setting(), "/ebook");
         assert_eq!(Preset::Print.setting(), "/printer");
         assert_eq!(Preset::default(), Preset::Ebook);
+    }
+
+    #[test]
+    fn size_change_reports_savings_growth_and_no_change() {
+        assert_eq!(
+            size_change(1_000, 600),
+            (
+                "400 B smaller".into(),
+                "Saved 40.0% of the original size".into(),
+                Some(true),
+            )
+        );
+        assert_eq!(
+            size_change(1_000, 1_250),
+            (
+                "250 B larger".into(),
+                "Output is 25.0% larger".into(),
+                Some(false),
+            )
+        );
+        assert_eq!(
+            size_change(1_000, 1_000),
+            (
+                "No change".into(),
+                "Your PDF is ready with the same file size".into(),
+                None,
+            )
+        );
     }
 
     #[test]
