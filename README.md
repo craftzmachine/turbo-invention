@@ -1,6 +1,24 @@
 # PDF Compressor
 
-A Windows desktop app for compressing one PDF at a time with Ghostscript. It saves a separate `_compressed.pdf` copy and offers Screen, Ebook, and Print presets.
+A Windows desktop app for compressing one PDF at a time with Ghostscript and Iced. It saves a separate compressed copy and offers Screen, Ebook, and Print presets. The app uses a dark interface with drag and drop, a live indeterminate progress bar, elapsed time, cancellation, destination-folder selection, and before/after size reporting.
+
+## Features
+
+- Choose a PDF with the file picker or drag it into the app.
+- Select Screen, Ebook (default), or Print compression.
+- Save beside the source PDF by default, or select another existing destination folder.
+- Keep existing files safe: if the proposed output name is taken, the app creates a numbered name such as `document_compressed_2.pdf`.
+- Cancel a running compression. Ghostscript is stopped and its temporary output is removed; the source PDF remains available for retry.
+- Open the compressed PDF or its containing folder after completion.
+- Ghostscript runs as a background process without opening a console window.
+
+## Code layout
+
+- `src/main.rs` — app startup, window icon, and Windows no-console setting.
+- `src/app.rs` — application state, messages, event subscriptions, and workflow.
+- `src/ui.rs` — Iced layout and styling.
+- `src/compression.rs` — Ghostscript discovery and cancellable process execution.
+- `src/files.rs` — PDF validation, safe output naming, file size formatting, and open actions.
 
 ## Development requirements
 
@@ -15,6 +33,14 @@ cargo run
 ```
 
 If Ghostscript is installed in a non-standard location, add its `bin` directory to `PATH` or set `GHOSTSCRIPT` to the full path of `gswin64c.exe`.
+
+Run formatting, compilation, and unit checks with:
+
+```powershell
+cargo fmt -- --check
+cargo check
+cargo test
+```
 
 ## Create a portable app folder
 
