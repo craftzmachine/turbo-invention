@@ -1,0 +1,9 @@
+[package]
+name = "pdf-compressor"
+version = "0.1.0"
+edition = "2024"
+description = "A simple Windows PDF compressor powered by Ghostscript and Iced"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool"] }
+rfd = "0.18"
