@@ -1,6 +1,6 @@
 # PDF Compressor
 
-A Windows desktop app for compressing one PDF at a time with Ghostscript and Iced. It saves a separate compressed copy and offers Screen, Ebook, and Print presets. The app uses a dark interface with drag and drop, a live indeterminate progress bar, elapsed time, cancellation, destination-folder selection, and before/after size reporting.
+A Windows desktop app for compressing PDFs and exporting detected PDF tables to Excel. It is built with Rust and Iced, with a dark interface and separate **Compress PDF** and **PDF to Excel** tabs.
 
 ## Features
 
@@ -11,6 +11,11 @@ A Windows desktop app for compressing one PDF at a time with Ghostscript and Ice
 - Cancel a running compression. Ghostscript is stopped and its temporary output is removed; the source PDF remains available for retry.
 - Open the compressed PDF or its containing folder after completion.
 - Ghostscript runs as a background process without opening a console window.
+- Extract selectable PDF tables into an `.xlsx` workbook, review a read-only preview, then export. Each table gets its own worksheet.
+- Excel extraction uses an adaptive page worker pool capped at 8 threads, limited by available CPUs, page count, and a memory budget. Pages and worksheets stay in source order.
+- Excel exports use collision-safe names such as `document_converted.xlsx` and `document_converted_2.xlsx`.
+- Scanned PDFs that need OCR are not supported by the Excel tab yet.
+- Ghostscript `pdfwrite` compression remains a single background process to preserve the document. Ghostscript's rendering thread option does not accelerate `pdfwrite`.
 
 ## Code layout
 
@@ -18,13 +23,14 @@ A Windows desktop app for compressing one PDF at a time with Ghostscript and Ice
 - `src/app.rs` — application state, messages, event subscriptions, and workflow.
 - `src/ui.rs` — Iced layout and styling.
 - `src/compression.rs` — Ghostscript discovery and cancellable process execution.
+- `src/excel.rs` — parallel table extraction, preview data, and XLSX workbook generation.
 - `src/files.rs` — PDF validation, safe output naming, file size formatting, and open actions.
 
 ## Development requirements
 
 - Rust toolchain (Cargo)
 - A complete Windows linker toolchain. For `x86_64-pc-windows-gnu`, install MinGW-w64 tools, including `dlltool.exe`, `as.exe`, and `windres.exe`, and add their `bin` folder to `PATH`. Alternatively, use the `x86_64-pc-windows-msvc` Rust target with Microsoft C++ Build Tools installed.
-- Ghostscript for Windows to compress PDFs while developing. The app first checks for a bundled runtime, then `GHOSTSCRIPT`, `PATH`, and standard Program Files locations.
+- Ghostscript for Windows to compress PDFs while developing. The app first checks for a bundled runtime, then `GHOSTSCRIPT`, `PATH`, and standard Program Files locations. PDF table extraction and Excel export are provided by Rust libraries and need no separate runtime.
 
 ## Run during development
 

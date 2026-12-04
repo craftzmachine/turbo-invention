@@ -2,6 +2,7 @@
 
 mod app;
 mod compression;
+mod excel;
 mod files;
 mod ui;
 

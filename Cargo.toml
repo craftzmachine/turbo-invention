@@ -7,3 +7,6 @@ description = "A simple Windows PDF compressor powered by Ghostscript and Iced"
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool"] }
 rfd = "0.18"
+pdf_oxide = { version = "0.3.78", default-features = false, features = ["parallel"] }
+rayon = "1.12"
+rust_xlsxwriter = "0.105"

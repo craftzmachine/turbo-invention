@@ -64,18 +64,36 @@ pub(crate) fn validate_pdf_output(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn next_output_path(input: &Path, output_directory: &Path) -> Result<PathBuf, String> {
+    next_output_path_with_suffix(input, output_directory, "_compressed.pdf")
+}
+
+pub(crate) fn next_excel_output_path(
+    input: &Path,
+    output_directory: &Path,
+) -> Result<PathBuf, String> {
+    next_output_path_with_suffix(input, output_directory, "_converted.xlsx")
+}
+
+fn next_output_path_with_suffix(
+    input: &Path,
+    output_directory: &Path,
+    suffix: &str,
+) -> Result<PathBuf, String> {
     let stem = input
         .file_stem()
         .ok_or_else(|| "The selected file has no valid name.".to_string())?;
     let mut name = stem.to_os_string();
-    name.push("_compressed.pdf");
+    name.push(suffix);
     let candidate = output_directory.join(name);
     if !candidate.exists() {
         return Ok(candidate);
     }
     for index in 2..=u32::MAX {
         let mut name = stem.to_os_string();
-        name.push(format!("_compressed_{index}.pdf"));
+        let (suffix_stem, extension) = suffix
+            .rsplit_once('.')
+            .ok_or_else(|| "The output extension is invalid.".to_string())?;
+        name.push(format!("{suffix_stem}_{index}.{extension}"));
         let candidate = output_directory.join(name);
         if !candidate.exists() {
             return Ok(candidate);
@@ -88,7 +106,11 @@ pub(crate) fn temporary_output_path(output: &Path) -> Result<PathBuf, String> {
     for _ in 0..100 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let mut name = output.file_stem().unwrap_or_default().to_os_string();
-        name.push(format!(".tmp-{}-{sequence}.pdf", std::process::id()));
+        let extension = output
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        name.push(format!(".tmp-{}-{sequence}{extension}", std::process::id()));
         let candidate = output.with_file_name(name);
         match OpenOptions::new()
             .write(true)
@@ -116,6 +138,10 @@ pub(crate) fn publish_without_overwrite(
 ) -> Result<PathBuf, String> {
     let parent = initial.parent().unwrap_or_else(|| Path::new("."));
     let stem = initial.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = initial
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
     let mut candidate = initial.to_path_buf();
     for index in 1..=u32::MAX {
         // A hard link creates the destination atomically and fails if it exists. On
@@ -124,22 +150,21 @@ pub(crate) fn publish_without_overwrite(
             Ok(()) => {
                 fs::remove_file(temporary).map_err(|error| {
                     format!(
-                        "Saved the compressed PDF but could not remove its temporary file: {error}"
+                        "Saved the output file but could not remove its temporary file: {error}"
                     )
                 })?;
                 return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 candidate = if index == 1 {
-                    parent.join(format!("{stem}_2.pdf"))
+                    parent.join(format!("{stem}_2{extension}"))
                 } else {
-                    parent.join(format!("{stem}_{}.pdf", index + 1))
+                    parent.join(format!("{stem}_{}{extension}", index + 1))
                 };
             }
             Err(error) => {
                 let _ = fs::remove_file(temporary);
-                let _ = fs::remove_file(temporary);
-                return Err(format!("Could not save the compressed PDF: {error}"));
+                return Err(format!("Could not save the output file: {error}"));
             }
         }
     }
@@ -280,6 +305,22 @@ mod tests {
     }
 
     #[test]
+    fn excel_output_naming_uses_numbered_non_conflicting_names() {
+        let directory = temp_dir();
+        let input = directory.join("report.pdf");
+        assert_eq!(
+            next_excel_output_path(&input, &directory).unwrap(),
+            directory.join("report_converted.xlsx")
+        );
+        fs::write(directory.join("report_converted.xlsx"), b"existing").unwrap();
+        assert_eq!(
+            next_excel_output_path(&input, &directory).unwrap(),
+            directory.join("report_converted_2.xlsx")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn size_change_handles_smaller_equal_and_larger_outputs() {
         assert_eq!(
             size_change(1_000, 600),
@@ -313,6 +354,20 @@ mod tests {
         assert_eq!(published, directory.join("paper_compressed_2.pdf"));
         assert_eq!(fs::read(&output).unwrap(), b"original");
         assert_eq!(fs::read(published).unwrap(), b"%PDF-new");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn publish_collision_preserves_xlsx_extension() {
+        let directory = temp_dir();
+        let temporary = directory.join("report_converted.tmp-123-0.xlsx");
+        let output = directory.join("report_converted.xlsx");
+        fs::write(&temporary, b"PK\x03\x04new").unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let published = publish_without_overwrite(&temporary, &output).unwrap();
+        assert_eq!(published, directory.join("report_converted_2.xlsx"));
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        assert!(fs::read(&published).unwrap().starts_with(b"PK\x03\x04"));
         let _ = fs::remove_dir_all(directory);
     }
 }
